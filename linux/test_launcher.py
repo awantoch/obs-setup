@@ -69,41 +69,13 @@ class SafetyChecks(unittest.TestCase):
         self.assertTrue(any(n=='StartRecord' for n,d in obs.calls))
 
 
-    def test_stop_saves_before_quit(self):
+    def test_stop_saves_without_quitting(self):
         obs=FakeObs(active=True)
-        def quit_after_save(client):
-            self.assertFalse(client.active)
-            self.assertTrue(any(n=='StopRecord' for n,d in client.calls))
-        with patch.object(launcher,'quit_if_idle',side_effect=quit_after_save) as quit_call:
-            self.run_action(obs,'stop')
-        quit_call.assert_called_once_with(obs)
-
-    def test_quit_preserves_active_outputs(self):
-        for output in ['GetStreamStatus','GetReplayBufferStatus','GetVirtualCamStatus']:
-            obs=FakeObs(extra=output)
-            with patch.object(launcher.os,'kill') as kill:
-                launcher.quit_if_idle(obs)
-            kill.assert_not_called()
-
-    def test_quit_preserves_new_recording(self):
         with patch.object(launcher.os,'kill') as kill:
-            launcher.quit_if_idle(FakeObs(active=True))
+            self.run_action(obs,'stop')
+        self.assertFalse(obs.active)
+        self.assertTrue(any(n=='StopRecord' for n,d in obs.calls))
         kill.assert_not_called()
-
-
-
-    def test_quit_waits_for_recording_state_reset(self):
-        obs=FakeObs()
-        original=obs.call
-        statuses=iter([{'outputActive':True},{'outputActive':False},{'outputActive':False}])
-        def delayed_status(name, **data):
-            if name=='GetRecordStatus':return next(statuses)
-            return original(name, **data)
-        obs.call=delayed_status
-        with patch.object(launcher,'obs_pid',return_value=2147483647), patch.object(launcher.os,'kill') as kill, patch.object(launcher.time,'sleep') as sleep:
-            launcher.quit_if_idle(obs)
-        sleep.assert_called_once_with(0.1)
-        kill.assert_called_once_with(2147483647,launcher.signal.SIGINT)
 
 
 if __name__=='__main__':unittest.main()

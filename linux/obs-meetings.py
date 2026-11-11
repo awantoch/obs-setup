@@ -6,7 +6,6 @@ import hashlib
 import fcntl
 import os
 import shutil
-import signal
 import json
 from pathlib import Path
 import subprocess
@@ -143,24 +142,6 @@ def minimize(obs):
     raise RuntimeError('Could not find OBS’s Show/Hide tray action. Enable its system tray; use English OBS labels for automatic hiding.')
 
 
-def quit_if_idle(obs):
-    # The output-stopped event can precede the UI's active-state reset.
-    for _ in range(10):
-        if not obs.call('GetRecordStatus')['outputActive']:
-            break
-        time.sleep(0.1)
-    if active_outputs(obs, include_record=True):
-        print('Recording saved; OBS kept open because another output is active.')
-        return
-    pid = obs_pid()
-    # OBS handles SIGINT by saving settings and closing its main window normally.
-    os.kill(pid, signal.SIGINT)
-    for _ in range(100):
-        if not Path(f'/proc/{pid}').exists():
-            return
-        time.sleep(0.1)
-    raise RuntimeError('Recording saved, but OBS has not quit. Check it for a confirmation dialog.')
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -180,7 +161,6 @@ def main():
             if current != (MODE, MODE):
                 raise RuntimeError('Another OBS mode is recording; stop it in OBS.')
             print(obs.stop_record(), flush=True)
-            quit_if_idle(obs)
             return
         if record['outputActive']:
             if current != (MODE, MODE):
