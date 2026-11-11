@@ -9,6 +9,8 @@ Portable macOS recording setup for two modes:
 
 This repository owns the capture settings, launchers, and capture setup instructions. [Meeting Review](https://github.com/awantoch/meeting-review) handles transcription and analysis independently.
 
+For Linux Meeting Capture and the application-menu launcher, see [linux/README.md](linux/README.md). The Linux port preserves the same three-track audio contract and uses PipeWire with software H.264 by default.
+
 ## Set up another Mac
 
 Install [OBS](https://obsproject.com/download) at `/Applications/OBS.app`. Launch it once to finish its first-run setup, then quit it. Clone and install:

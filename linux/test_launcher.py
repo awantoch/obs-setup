@@ -1,0 +1,67 @@
+"""Regression checks for preserving unrelated OBS activity."""
+import importlib.util
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location('launcher', Path(__file__).with_name('obs-meetings.py'))
+launcher = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(launcher)
+
+
+class FakeObs:
+    def __init__(self, active=False, profile='Meeting Capture', extra=None):
+        self.active, self.profile, self.extra = active, profile, extra
+        self.calls=[]
+
+    def call(self, name, **data):
+        self.calls.append((name,data))
+        if name=='GetRecordStatus':return {'outputActive':self.active}
+        if name=='GetProfileList':return {'currentProfileName':self.profile}
+        if name=='GetSceneCollectionList':return {'currentSceneCollectionName':self.profile}
+        if name=='GetReplayBufferStatus' and self.extra=='unavailable':raise RuntimeError('Replay buffer is not available.')
+        if name in ['GetStreamStatus','GetReplayBufferStatus','GetVirtualCamStatus']:return {'outputActive':name==self.extra}
+        if name=='GetInputList':return {'inputs':[{'inputName':'Screen'}]}
+        if name=='GetSceneItemId':return {'sceneItemId':1}
+        if name=='GetSceneItemTransform':return {'sceneItemTransform':{'sourceWidth':1920,'sourceHeight':1080}}
+        return {}
+
+    def close(self):pass
+
+
+class SafetyChecks(unittest.TestCase):
+    def run_action(self, obs, action):
+        with patch.object(launcher,'connect',return_value=obs), patch('sys.argv',['obs-meetings',action]), patch.object(launcher.subprocess,'run'):
+            launcher.main()
+
+    def test_start_preserves_other_recording(self):
+        obs=FakeObs(active=True,profile='Other')
+        with self.assertRaisesRegex(RuntimeError,'Another OBS mode'):
+            self.run_action(obs,'start')
+        self.assertFalse(any(n.startswith('Set') or n in ['StopRecord','StartRecord'] for n,d in obs.calls))
+
+    def test_stop_preserves_other_recording(self):
+        obs=FakeObs(active=True,profile='Other')
+        with self.assertRaisesRegex(RuntimeError,'Another OBS mode'):
+            self.run_action(obs,'stop')
+        self.assertFalse(any(n=='StopRecord' for n,d in obs.calls))
+
+    def test_repeated_start_preserves_meeting(self):
+        obs=FakeObs(active=True)
+        self.run_action(obs,'start')
+        self.assertFalse(any(n in ['StartRecord','StopRecord','SetCurrentProfile','SetCurrentSceneCollection'] for n,d in obs.calls))
+
+    def test_active_outputs_block_start(self):
+        for output in ['GetStreamStatus','GetReplayBufferStatus','GetVirtualCamStatus']:
+            obs=FakeObs(extra=output)
+            with self.assertRaisesRegex(RuntimeError,'active stream'):
+                self.run_action(obs,'start')
+            self.assertFalse(any(n=='StartRecord' for n,d in obs.calls))
+
+    def test_disabled_replay_buffer_does_not_block(self):
+        obs=FakeObs(extra='unavailable')
+        self.run_action(obs,'start')
+        self.assertTrue(any(n=='StartRecord' for n,d in obs.calls))
+
+
+if __name__=='__main__':unittest.main()
