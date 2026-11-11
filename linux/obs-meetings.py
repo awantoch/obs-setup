@@ -6,6 +6,7 @@ import hashlib
 import fcntl
 import os
 import shutil
+import signal
 import json
 from pathlib import Path
 import subprocess
@@ -77,7 +78,7 @@ def connect(start=False):
     log = Path.home() / '.local/state/obs-meetings/launcher.log'
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open('ab') as output:
-        subprocess.Popen(['obs', '--profile', MODE, '--collection', MODE, '--scene', MODE], stdout=output, stderr=output, start_new_session=True)
+        subprocess.Popen(['obs', '--minimize-to-tray', '--profile', MODE, '--collection', MODE, '--scene', MODE], stdout=output, stderr=output, start_new_session=True)
     for _ in range(120):
         time.sleep(0.5)
         try:
@@ -89,6 +90,76 @@ def connect(start=False):
 
 def mode(obs):
     return (obs.call('GetProfileList')['currentProfileName'], obs.call('GetSceneCollectionList')['currentSceneCollectionName'])
+
+
+
+def active_outputs(obs, include_record=False):
+    requests = ['GetStreamStatus', 'GetReplayBufferStatus', 'GetVirtualCamStatus']
+    if include_record:
+        requests.append('GetRecordStatus')
+    for request in requests:
+        try:
+            if obs.call(request).get('outputActive', False):
+                return True
+        except RuntimeError as error:
+            if 'not available' not in str(error):
+                raise
+    return False
+
+
+def obs_pid():
+    result = subprocess.run(['pgrep', '-u', str(os.getuid()), '-x', 'obs'], capture_output=True, text=True)
+    pids = result.stdout.split()
+    if len(pids) != 1:
+        raise RuntimeError('Expected one OBS process; leaving processes untouched.')
+    pid = int(pids[0])
+    if Path(f'/proc/{pid}/exe').resolve() != Path(shutil.which('obs')).resolve():
+        raise RuntimeError('OBS process identity changed; leaving it untouched.')
+    return pid
+
+
+def minimize(obs):
+    # Qt exports its native Show/Hide tray action through DBusMenu, also on Wayland.
+    import dbus
+    pid = obs_pid()
+    bus = dbus.SessionBus()
+    daemon = dbus.Interface(bus.get_object('org.freedesktop.DBus', '/org/freedesktop/DBus'), 'org.freedesktop.DBus')
+    watcher = dbus.Interface(bus.get_object('org.kde.StatusNotifierWatcher', '/StatusNotifierWatcher'), 'org.freedesktop.DBus.Properties')
+    for item in watcher.Get('org.kde.StatusNotifierWatcher', 'RegisteredStatusNotifierItems'):
+        service, _, tail = str(item).partition('/')
+        if int(daemon.GetConnectionUnixProcessID(service)) != pid:
+            continue
+        props = dbus.Interface(bus.get_object(service, '/' + tail), 'org.freedesktop.DBus.Properties')
+        path = props.Get('org.kde.StatusNotifierItem', 'Menu')
+        menu = dbus.Interface(bus.get_object(service, str(path)), 'com.canonical.dbusmenu')
+        _, root = menu.GetLayout(0, 1, dbus.Array(['label', 'enabled'], signature='s'))
+        for item_id, values, children in root[2]:
+            label = str(values.get('label', '')).replace('&', '').strip().casefold()
+            if label == 'show':
+                return
+            if label == 'hide':
+                menu.Event(item_id, 'clicked', dbus.Int32(0, variant_level=1), dbus.UInt32(0))
+                return
+    raise RuntimeError('Could not find OBS’s Show/Hide tray action. Enable its system tray; use English OBS labels for automatic hiding.')
+
+
+def quit_if_idle(obs):
+    # The output-stopped event can precede the UI's active-state reset.
+    for _ in range(10):
+        if not obs.call('GetRecordStatus')['outputActive']:
+            break
+        time.sleep(0.1)
+    if active_outputs(obs, include_record=True):
+        print('Recording saved; OBS kept open because another output is active.')
+        return
+    pid = obs_pid()
+    # OBS handles SIGINT by saving settings and closing its main window normally.
+    os.kill(pid, signal.SIGINT)
+    for _ in range(100):
+        if not Path(f'/proc/{pid}').exists():
+            return
+        time.sleep(0.1)
+    raise RuntimeError('Recording saved, but OBS has not quit. Check it for a confirmation dialog.')
 
 
 def main():
@@ -108,23 +179,16 @@ def main():
                 return
             if current != (MODE, MODE):
                 raise RuntimeError('Another OBS mode is recording; stop it in OBS.')
-            print(obs.stop_record())
+            print(obs.stop_record(), flush=True)
+            quit_if_idle(obs)
             return
         if record['outputActive']:
             if current != (MODE, MODE):
                 raise RuntimeError('Another OBS mode is recording; stop it before starting Meetings.')
-            if shutil.which('omarchy'):
-                subprocess.run(['omarchy', 'launch', 'or-focus', 'com.obsproject.Studio', 'obs'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            minimize(obs)
             print('Meeting recording already running; preserved.')
             return
-        active_outputs = []
-        for request in ['GetStreamStatus', 'GetReplayBufferStatus', 'GetVirtualCamStatus']:
-            try:
-                active_outputs.append(obs.call(request).get('outputActive', False))
-            except RuntimeError as error:
-                if 'not available' not in str(error):
-                    raise
-        if any(active_outputs):
+        if active_outputs(obs):
             raise RuntimeError('OBS has an active stream, replay buffer, or virtual camera; stop it before changing modes.')
         if current[0] != MODE:
             obs.call('SetCurrentProfile', profileName=MODE)
@@ -144,6 +208,7 @@ def main():
         else:
             obs.call('OpenInputPropertiesDialog', inputName='Screen')
             raise RuntimeError('Screen capture is not ready. Select the screen in OBS, then start again.')
+        minimize(obs)
         obs.call('StartRecord')
         print('Meeting recording started.')
     finally:
