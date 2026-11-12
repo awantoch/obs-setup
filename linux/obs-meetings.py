@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Control the named OBS meeting mode through its authenticated local WebSocket."""
+"""Control the named OBS meeting and camera modes through its authenticated local WebSocket."""
 import argparse
 import base64
 import hashlib
@@ -16,6 +16,10 @@ import uuid
 import websocket
 
 MODE = 'Meeting Capture'
+MODES = {
+    'meetings': {'profile': MODE, 'scene': MODE, 'source': 'Screen', 'label': 'Meeting'},
+    'camera': {'profile': 'Photo Booth', 'scene': 'Camera', 'source': 'Video Capture Device', 'label': 'Camera'},
+}
 CONFIG = Path.home() / '.config/obs-studio/plugin_config/obs-websocket/config.json'
 
 
@@ -65,7 +69,7 @@ class Obs:
         self.ws.close()
 
 
-def connect(start=False):
+def connect(start=False, profile=MODE, scene=MODE):
     try:
         return Obs()
     except (OSError, websocket.WebSocketException):
@@ -77,7 +81,7 @@ def connect(start=False):
     log = Path.home() / '.local/state/obs-meetings/launcher.log'
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open('ab') as output:
-        subprocess.Popen(['obs', '--minimize-to-tray', '--profile', MODE, '--collection', MODE, '--scene', MODE], stdout=output, stderr=output, start_new_session=True)
+        subprocess.Popen(['obs', '--minimize-to-tray', '--profile', profile, '--collection', profile, '--scene', scene], stdout=output, stderr=output, start_new_session=True)
     for _ in range(120):
         time.sleep(0.5)
         try:
@@ -143,11 +147,34 @@ def minimize(obs):
 
 
 
+
+def release_camera(obs):
+    # V4L2 keeps the webcam open while its collection is loaded, even in the tray.
+    # Return to the already configured screen mode after saving, unless another output needs it.
+    for _ in range(20):
+        if not obs.call('GetRecordStatus')['outputActive']:
+            break
+        time.sleep(0.1)
+    if active_outputs(obs, include_record=True):
+        return
+    profiles = obs.call('GetProfileList')['profiles']
+    collections = obs.call('GetSceneCollectionList')['sceneCollections']
+    if MODE in profiles and MODE in collections:
+        obs.call('SetCurrentProfile', profileName=MODE)
+        obs.call('SetCurrentSceneCollection', sceneCollectionName=MODE)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', nargs='?', choices=['start', 'stop', 'status'], default='start')
+    parser.add_argument('--mode', choices=MODES, default='camera' if Path(sys.argv[0]).name == 'obs-camera' else 'meetings')
+    parser.add_argument('--any-mode', action='store_true', help='stop either configured mode; never unrelated OBS modes')
     args = parser.parse_args()
-    obs = connect(start=args.action == 'start')
+    if args.any_mode and args.action != 'stop':
+        parser.error('--any-mode applies only to stop')
+    target = MODES[args.mode]
+    profile, scene, source, label = (target[k] for k in ['profile','scene','source','label'])
+    obs = connect(start=args.action == 'start', profile=profile, scene=scene)
     try:
         record = obs.call('GetRecordStatus')
         current = mode(obs)
@@ -158,39 +185,43 @@ def main():
             if not record['outputActive']:
                 print('No recording is running.')
                 return
-            if current != (MODE, MODE):
+            allowed = {(profile, profile)}
+            if args.any_mode:
+                allowed = {(m['profile'],m['profile']) for m in MODES.values()}
+            if current not in allowed:
                 raise RuntimeError('Another OBS mode is recording; stop it in OBS.')
             print(obs.stop_record(), flush=True)
+            if current == ('Photo Booth', 'Photo Booth'):
+                release_camera(obs)
             return
         if record['outputActive']:
-            if current != (MODE, MODE):
-                raise RuntimeError('Another OBS mode is recording; stop it before starting Meetings.')
+            if current != (profile, profile):
+                raise RuntimeError(f'Another OBS mode is recording; stop it before starting {label}.')
             minimize(obs)
-            print('Meeting recording already running; preserved.')
+            print(f'{label} recording already running; preserved.')
             return
         if active_outputs(obs):
             raise RuntimeError('OBS has an active stream, replay buffer, or virtual camera; stop it before changing modes.')
-        if current[0] != MODE:
-            obs.call('SetCurrentProfile', profileName=MODE)
-        if current[1] != MODE:
-            obs.call('SetCurrentSceneCollection', sceneCollectionName=MODE)
-        obs.call('SetCurrentProgramScene', sceneName=MODE)
-        # A new portal capture can need a user selection before the first recording.
+        if current[0] != profile:
+            obs.call('SetCurrentProfile', profileName=profile)
+        if current[1] != profile:
+            obs.call('SetCurrentSceneCollection', sceneCollectionName=profile)
+        obs.call('SetCurrentProgramScene', sceneName=scene)
         sources = obs.call('GetInputList')['inputs']
-        if not any(s['inputName'] == 'Screen' for s in sources):
-            raise RuntimeError('Meeting Capture has no Screen source. Finish the PipeWire screen setup first.')
-        item_id = obs.call('GetSceneItemId', sceneName=MODE, sourceName='Screen')['sceneItemId']
+        if not any(s['inputName'] == source for s in sources):
+            raise RuntimeError(f'{profile} has no {source} source. Finish its device setup in OBS first.')
+        item_id = obs.call('GetSceneItemId', sceneName=scene, sourceName=source)['sceneItemId']
         for _ in range(40):
-            transform = obs.call('GetSceneItemTransform', sceneName=MODE, sceneItemId=item_id)['sceneItemTransform']
+            transform = obs.call('GetSceneItemTransform', sceneName=scene, sceneItemId=item_id)['sceneItemTransform']
             if transform['sourceWidth'] > 0 and transform['sourceHeight'] > 0:
                 break
             time.sleep(0.25)
         else:
-            obs.call('OpenInputPropertiesDialog', inputName='Screen')
-            raise RuntimeError('Screen capture is not ready. Select the screen in OBS, then start again.')
+            obs.call('OpenInputPropertiesDialog', inputName=source)
+            raise RuntimeError(f'{source} capture is not ready. Select the device in OBS, then start again.')
         minimize(obs)
         obs.call('StartRecord')
-        print('Meeting recording started.')
+        print(f'{label} recording started.')
     finally:
         obs.close()
 
